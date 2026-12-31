@@ -1,0 +1,139 @@
+name: R-scape automatically after CMfinder
+
+# Chains itself to the CMfinder run: when "MMseqs2 clustering, both
+# passes" finishes, whenever that is, this scores every motif with
+# R-scape and pushes the power table. Nothing outside GitHub has to be
+# awake for this to happen.
+
+on:
+  workflow_run:
+    workflows: ["MMseqs2 clustering, both passes"]
+    types: [completed]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  score:
+    name: ${{ matrix.pass }} rscape ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [passa, passb]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Fetch this shard's motifs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.pass }}-mm-motifs-${{ matrix.shard }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: incoming
+
+      - name: Unpack
+        run: |
+          mkdir -p motifs
+          for t in incoming/*.tar.gz; do tar xzf "$t" -C motifs; done
+          echo "alignments: $(find motifs -name '*.motif.*' | wc -l)"
+
+      - name: Score with R-scape
+        shell: bash -el {0}
+        run: python scripts/rscape_shard.py motifs rscape_${{ matrix.shard }}.csv 4
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rs-${{ matrix.pass }}-${{ matrix.shard }}
+          path: rscape_${{ matrix.shard }}.csv
+          retention-days: 14
+
+  collect:
+    name: merge ${{ matrix.pass }}
+    needs: score
+    if: always()
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [passa, passb]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rs-${{ matrix.pass }}-*
+          path: parts
+          merge-multiple: false
+
+      - name: Merge and summarise
+        run: |
+          python - <<'PY'
+          import csv, glob, os, statistics as st
+          files = sorted(glob.glob("parts/*/rscape_*.csv"))
+          rows, header = [], None
+          for f in files:
+              with open(f) as fh:
+                  r = csv.reader(fh)
+                  h = next(r, None)
+                  if h and header is None:
+                      header = h
+                  rows.extend(x for x in r if x)
+          os.makedirs("table", exist_ok=True)
+          with open("table/rscape_power.csv", "w", newline="") as fh:
+              w = csv.writer(fh)
+              if header:
+                  w.writerow(header)
+              w.writerows(rows)
+          print(f"{len(files)} parts, {len(rows)} alignments")
+
+          # the summary that matters, printed straight into the log
+          idx = {name: i for i, name in enumerate(header or [])}
+          def num(row, key, cast=float):
+              try:
+                  return cast(row[idx[key]])
+              except (ValueError, KeyError, IndexError):
+                  return None
+          ns   = [num(r, "nseq", int) for r in rows]
+          ns   = [x for x in ns if x is not None]
+          cov  = [num(r, "n_cov", int) for r in rows]
+          p10  = [num(r, "n_power10", int) for r in rows]
+          both = sum(1 for r in rows
+                     if (num(r, "n_cov", int) or 0) >= 1 and (num(r, "n_power10", int) or 0) >= 1)
+          strict = sum(1 for r in rows
+                       if (num(r, "n_cov", int) or 0) >= 2 and (num(r, "n_power20", int) or 0) >= 2)
+          n = max(len(rows), 1)
+          if ns:
+              print(f"median depth: {st.median(ns)}")
+          print(f"no power at 0.10: {sum(1 for x in p10 if (x or 0) == 0)} ({100*sum(1 for x in p10 if (x or 0)==0)/n:.1f}%)")
+          print(f"covariation and power: {both} ({100*both/n:.2f}%)")
+          print(f"strict: {strict} ({100*strict/n:.2f}%)")
+          PY
+          wc -l table/rscape_power.csv
+
+      - name: Push the table
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/push && cd /tmp/push
+          git init -q
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp -r "$GITHUB_WORKSPACE/table" .
+          git add table
+          git commit -q -m "${{ matrix.pass }} R-scape with power, MMseqs2 clusters"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" \
+            HEAD:refs/heads/results-${{ matrix.pass }}-mm
