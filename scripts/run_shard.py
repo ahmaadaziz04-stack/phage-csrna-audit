@@ -27,8 +27,10 @@ from concurrent.futures import ProcessPoolExecutor
 CAP = 50                      # CMfinder gains little past ~50 sequences
 TIMEOUT_S = 3600              # per cluster
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CLUST = os.path.join(ROOT, "clusters")
-OUT = os.path.join(ROOT, "out")
+# CLUSTERS_DIR and OUT_DIR let the same script serve Pass A (clusters in
+# the repo) and Pass B (clusters built by an earlier job in the run).
+CLUST = os.environ.get("CLUSTERS_DIR") or os.path.join(ROOT, "clusters")
+OUT = os.environ.get("OUT_DIR") or os.path.join(ROOT, "out")
 
 
 def find_cmfinder():

@@ -1,0 +1,127 @@
+name: Pass B — 27,000 genomes end to end
+
+# Pass B fetches its own genomes inside the runner: 4.2 GB of GenBank
+# records do not belong in git, and the accession list is 291 kB.
+#
+# The prepare job builds the clusters and pushes them to a branch; the
+# shards then check that branch out. Passing them as an artifact would
+# be simpler but the free artifact allowance is small, and a branch also
+# leaves the cluster set citable alongside the paper.
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_batches:
+        description: "Genome batches to fetch (0 = all 271)"
+        default: "0"
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  CLUSTER_BRANCH: passb-clusters
+
+jobs:
+  prepare:
+    name: fetch, intergenic, blast, cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      clusters: ${{ steps.count.outputs.clusters }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Fetch genomes from NCBI
+        shell: bash -el {0}
+        env:
+          NCBI_TOOL: phage-csrna-audit
+          NCBI_EMAIL: ahmaadaziz04@gmail.com
+        run: |
+          if [ "${{ inputs.max_batches }}" = "0" ]; then
+            python scripts/fetch_genomes.py ids/refseq2_all_ids.txt gb 100
+          else
+            head -n $(( ${{ inputs.max_batches }} * 100 )) ids/refseq2_all_ids.txt > ids/subset.txt
+            python scripts/fetch_genomes.py ids/subset.txt gb 100
+          fi
+          du -sh gb
+          ls gb | wc -l
+
+      - name: Extract intergenic regions
+        shell: bash -el {0}
+        run: python scripts/intergenic.py gb intergenic.fna 50 1000000
+
+      - name: Cluster them
+        shell: bash -el {0}
+        run: python scripts/cluster.py intergenic.fna passb 4
+
+      - name: Count and report
+        id: count
+        shell: bash -el {0}
+        run: |
+          N=$(ls passb/clusters/cl_*.fna 2>/dev/null | wc -l)
+          echo "clusters=$N" >> "$GITHUB_OUTPUT"
+          echo "clusters: $N"
+          du -sh passb/clusters
+
+      - name: Push the clusters to their own branch
+        shell: bash -el {0}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan "$CLUSTER_BRANCH"
+          git rm -rq --cached . || true
+          mkdir -p staged && mv passb/clusters staged/clusters
+          cp intergenic.fna staged/ || true
+          rm -rf clusters gb passb || true
+          git add -f staged
+          git commit -q -m "Pass B clusters: ${{ steps.count.outputs.clusters }} clusters from the 27k genome set"
+          git push -f origin "$CLUSTER_BRANCH"
+
+  shards:
+    name: CMfinder shard ${{ matrix.shard }}
+    needs: prepare
+    if: needs.prepare.outputs.clusters != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the Pass B clusters
+        run: |
+          git fetch origin "$CLUSTER_BRANCH" --depth 1
+          git checkout FETCH_HEAD -- staged/clusters
+          ls staged/clusters | wc -l
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Run shard
+        shell: bash -el {0}
+        env:
+          CLUSTERS_DIR: staged/clusters
+          OUT_DIR: out
+        run: python scripts/run_shard.py ${{ matrix.shard }} 20 4
+
+      - name: Pack the motifs
+        if: always()
+        run: tar czf passb-motifs-${{ matrix.shard }}.tar.gz -C out .
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: passb-motifs-${{ matrix.shard }}
+          path: passb-motifs-${{ matrix.shard }}.tar.gz
+          retention-days: 7
