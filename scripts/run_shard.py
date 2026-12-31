@@ -15,6 +15,7 @@ the same reason. Output goes to out/<cluster>/ plus out/log_<shard>.csv.
 """
 import csv
 import glob
+import hashlib
 import os
 import random
 import shutil
@@ -73,8 +74,11 @@ def run_cluster(name):
     try:
         seqs = read_fasta(os.path.join(CLUST, name))
         if len(seqs) > CAP:
-            # deterministic subsample, same rule as the local run
-            seqs = random.Random(abs(hash(name)) & 0xffffffff).sample(seqs, CAP)
+            # Seed from a stable digest of the cluster name, not from
+            # hash(): Python salts string hashing per process, so hash()
+            # would give a different subsample on every run.
+            seed = int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big")
+            seqs = random.Random(seed).sample(seqs, CAP)
         with open(os.path.join(tmp, "in.fna"), "w") as fh:
             for h, s in seqs:
                 fh.write(h + "\n" + s + "\n")
