@@ -128,11 +128,15 @@ def main():
     print(f"{len(names):,} regions", flush=True)
 
     if len(sys.argv) <= 3:
-        hits = list(load_hits(hitsdir))
-        print(f"{len(hits):,} hit lines held in memory\n", flush=True)
+        # Stream the hit files once per threshold rather than holding
+        # them: 98 million lines as Python tuples needs about 20 GB and
+        # the runner has 16.
+        print(f"sweeping {len(SWEEP)} threshold sets, streaming the hits each time\n",
+              flush=True)
         for ident, aln, cov in SWEEP:
-            groups, used = build(hits, names, ident, aln, cov)
+            groups, used = build(load_hits(hitsdir), names, ident, aln, cov)
             summarise(groups, names, used, f"id{ident:.0f} aln{aln} cov{cov:.1f}")
+            del groups
         return
 
     outdir, ident, aln, cov = sys.argv[3], float(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6])
