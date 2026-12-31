@@ -1,0 +1,115 @@
+name: R-scape and power over the CMfinder motifs
+
+# Stage 5. Takes the motifs produced by an earlier CMfinder run, runs
+# R-scape on every alignment, and records covariation together with the
+# power to detect it. The merged table is pushed to a branch rather than
+# left as an artifact, so it can be fetched with plain git.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: "Run ID whose motif artifacts to score"
+        required: true
+      artifact_prefix:
+        description: "Artifact name prefix (motifs- or passb-motifs-)"
+        default: "motifs-"
+        required: false
+      results_branch:
+        description: "Branch to push the table to"
+        default: "results-passa"
+        required: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  score:
+    name: R-scape shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Fetch this shard's motifs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}${{ matrix.shard }}
+          run-id: ${{ inputs.source_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: incoming
+
+      - name: Unpack
+        run: |
+          mkdir -p motifs
+          for t in incoming/*.tar.gz; do tar xzf "$t" -C motifs; done
+          echo "alignments: $(find motifs -name '*.motif.*' | wc -l)"
+
+      - name: Score with R-scape
+        shell: bash -el {0}
+        run: python scripts/rscape_shard.py motifs rscape_${{ matrix.shard }}.csv 4
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rscape-${{ matrix.shard }}
+          path: rscape_${{ matrix.shard }}.csv
+          retention-days: 7
+
+  collect:
+    name: merge and push the table
+    needs: score
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rscape-*
+          path: parts
+          merge-multiple: true
+
+      - name: Merge
+        run: |
+          python - <<'PY'
+          import csv, glob, os
+          files = sorted(glob.glob("parts/rscape_*.csv"))
+          rows, header = [], None
+          for f in files:
+              with open(f) as fh:
+                  r = csv.reader(fh)
+                  h = next(r, None)
+                  if h and header is None:
+                      header = h
+                  rows.extend(row for row in r if row)
+          os.makedirs("table", exist_ok=True)
+          with open("table/rscape_power.csv", "w", newline="") as fh:
+              w = csv.writer(fh)
+              w.writerow(header)
+              w.writerows(rows)
+          print(f"{len(files)} parts, {len(rows)} alignments")
+          PY
+          wc -l table/rscape_power.csv
+
+      - name: Push the table
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan "${{ inputs.results_branch }}"
+          git rm -rq --cached . || true
+          find . -maxdepth 1 ! -name . ! -name .git ! -name table -exec rm -rf {} + || true
+          git add -f table
+          git commit -q -m "R-scape with power over the CMfinder motifs (source run ${{ inputs.source_run }})"
+          git push -f origin "${{ inputs.results_branch }}"
