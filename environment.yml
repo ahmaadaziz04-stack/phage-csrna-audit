@@ -10,3 +10,4 @@ dependencies:
   - rscape
   - blast
   - biopython
+  - mmseqs2

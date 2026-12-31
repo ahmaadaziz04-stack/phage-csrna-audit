@@ -1,0 +1,107 @@
+name: MMseqs2 clustering, both passes
+
+# Replaces single-linkage clustering, which chained: at Pass B's scale a
+# quarter of all regions ended up in one component at every threshold
+# tried, because the similarity network is genuinely dense. MMseqs2
+# clusters around representatives, so no chain forms.
+#
+# Both passes are reclustered the same way, so they stay comparable.
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_id:
+        default: "0.80"
+        required: false
+      cov:
+        default: "0.70"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  cluster:
+    name: cluster ${{ matrix.pass }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [passa, passb]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the regions
+        run: |
+          git fetch origin ${{ matrix.pass }}-intergenic --depth 1
+          git checkout FETCH_HEAD -- intergenic.fna.gz
+          gunzip -c intergenic.fna.gz > intergenic.fna
+          echo "regions: $(grep -c '^>' intergenic.fna)"
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Cluster with MMseqs2
+        shell: bash -el {0}
+        run: |
+          python scripts/cluster_mmseqs.py intergenic.fna out \
+            ${{ inputs.min_id }} ${{ inputs.cov }} 4
+
+      - name: Push the clusters
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/push/staged && cd /tmp/push
+          git init -q
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp -r "$GITHUB_WORKSPACE/out/clusters" staged/clusters
+          git add staged
+          git commit -q -m "${{ matrix.pass }} clusters, MMseqs2 at id ${{ inputs.min_id }} cov ${{ inputs.cov }}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" \
+            HEAD:refs/heads/${{ matrix.pass }}-mmclusters
+
+  cmfinder:
+    name: ${{ matrix.pass }} cmfinder ${{ matrix.shard }}
+    needs: cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [passa, passb]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the clusters
+        run: |
+          git fetch origin ${{ matrix.pass }}-mmclusters --depth 1
+          git checkout FETCH_HEAD -- staged/clusters
+          ls staged/clusters | wc -l
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Run shard
+        shell: bash -el {0}
+        env:
+          CLUSTERS_DIR: staged/clusters
+          OUT_DIR: out
+        run: python scripts/run_shard.py ${{ matrix.shard }} 10 4
+
+      - name: Pack
+        if: always()
+        run: tar czf ${{ matrix.pass }}-mm-motifs-${{ matrix.shard }}.tar.gz -C out .
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.pass }}-mm-motifs-${{ matrix.shard }}
+          path: ${{ matrix.pass }}-mm-motifs-${{ matrix.shard }}.tar.gz
+          retention-days: 7
