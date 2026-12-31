@@ -49,9 +49,11 @@ def main():
     tmp = os.path.join(outdir, "mmtmp")
     prefix = os.path.join(outdir, "mm")
 
+    # easy-cluster detects nucleotide input itself; --search-type is not
+    # one of its parameters in MMseqs2 20.
     cmd = ["mmseqs", "easy-cluster", src, prefix, tmp,
            "--min-seq-id", min_id, "-c", cov, "--cov-mode", "1",
-           "--search-type", "3", "--threads", threads]
+           "--threads", threads]
     print(" ".join(cmd), flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
