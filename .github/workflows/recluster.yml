@@ -1,0 +1,96 @@
+name: Recluster the Pass B hits
+
+# Single linkage chains. At Pass B's scale the Pass A thresholds put
+# 485,590 of 819,768 regions into one component, which is not a family
+# and would make CMfinder align unrelated sequences. This reruns only
+# the clustering, against the BLAST hits an earlier run already produced,
+# so nothing has to be searched again.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: "Run ID whose hits-* artifacts to use"
+        required: true
+      mode:
+        description: "sweep (report only) or write"
+        default: "sweep"
+        required: false
+      min_ident:
+        default: "80"
+        required: false
+      min_aln:
+        default: "50"
+        required: false
+      min_cov:
+        default: "0.5"
+        required: false
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  IG_BRANCH: passb-intergenic
+  CL_BRANCH: passb-clusters
+
+jobs:
+  recluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    outputs:
+      clusters: ${{ steps.count.outputs.clusters }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the regions
+        run: |
+          git fetch origin "$IG_BRANCH" --depth 1
+          git checkout FETCH_HEAD -- intergenic.fna.gz
+          gunzip -c intergenic.fna.gz > intergenic.fna
+          grep -c '^>' intergenic.fna
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hits-*
+          path: hits
+          run-id: ${{ inputs.source_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          merge-multiple: true
+
+      - name: What came down
+        run: |
+          ls -lh hits | head
+          du -sh hits
+
+      - name: Sweep the thresholds
+        if: inputs.mode == 'sweep'
+        run: python scripts/cluster_sweep.py intergenic.fna hits
+
+      - name: Write the clusters
+        if: inputs.mode != 'sweep'
+        run: |
+          python scripts/cluster_sweep.py intergenic.fna hits passb \
+            ${{ inputs.min_ident }} ${{ inputs.min_aln }} ${{ inputs.min_cov }}
+
+      - id: count
+        if: inputs.mode != 'sweep'
+        run: |
+          N=$(ls passb/clusters/cl_*.fna 2>/dev/null | wc -l)
+          echo "clusters=$N" >> "$GITHUB_OUTPUT"
+          echo "clusters: $N"
+
+      - name: Push the clusters
+        if: inputs.mode != 'sweep'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/push/staged && cd /tmp/push
+          git init -q
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp -r "$GITHUB_WORKSPACE/passb/clusters" staged/clusters
+          git add staged
+          git commit -q -m "Pass B clusters at id${{ inputs.min_ident }} aln${{ inputs.min_aln }} cov${{ inputs.min_cov }}: ${{ steps.count.outputs.clusters }}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" \
+            HEAD:refs/heads/$CL_BRANCH
