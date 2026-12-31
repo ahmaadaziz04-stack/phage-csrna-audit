@@ -1,0 +1,196 @@
+name: Pass B — sharded
+
+# Pass B in four phases, so that no single job holds hours of work it
+# can lose. The all-against-all BLAST is the expensive step, and it is
+# split across 20 runners by query; every hit the single-job version
+# would have found is still found, because the database is always the
+# whole set.
+#
+#   prep     fetch 27k genomes, extract intergenic, push it gzipped
+#   blast    20 shards, each querying its slice against the whole set
+#   cluster  union-find over all the hits, push the clusters
+#   cmfinder 20 shards over those clusters
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_prep:
+        description: "Reuse the intergenic branch from an earlier run (true/false)"
+        default: "false"
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  IG_BRANCH: passb-intergenic
+  CL_BRANCH: passb-clusters
+
+jobs:
+  prep:
+    name: fetch and extract
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if asked
+        id: skip
+        run: echo "skip=${{ inputs.skip_prep }}" >> "$GITHUB_OUTPUT"
+
+      - uses: mamba-org/setup-micromamba@v2
+        if: steps.skip.outputs.skip != 'true'
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Fetch genomes
+        if: steps.skip.outputs.skip != 'true'
+        shell: bash -el {0}
+        env:
+          NCBI_TOOL: phage-csrna-audit
+          NCBI_EMAIL: ahmaadaziz04@gmail.com
+        run: python scripts/fetch_genomes.py ids/refseq2_all_ids.txt gb 100
+
+      - name: Extract intergenic
+        if: steps.skip.outputs.skip != 'true'
+        shell: bash -el {0}
+        run: |
+          python scripts/intergenic.py gb intergenic.fna 50 1000000
+          gzip -9 -c intergenic.fna > intergenic.fna.gz
+          ls -lh intergenic.fna.gz
+          # GitHub refuses a file over 100 MB
+          test "$(stat -c%s intergenic.fna.gz)" -lt 99000000
+
+      - name: Push it
+        if: steps.skip.outputs.skip != 'true'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan "$IG_BRANCH"
+          git rm -rq --cached . || true
+          find . -maxdepth 1 ! -name . ! -name .git ! -name intergenic.fna.gz -exec rm -rf {} + || true
+          git add -f intergenic.fna.gz
+          git commit -q -m "Pass B intergenic regions from the 27k genome set"
+          git push -f origin "$IG_BRANCH"
+
+  blast:
+    name: blast shard ${{ matrix.shard }}
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the regions
+        run: |
+          git fetch origin "$IG_BRANCH" --depth 1
+          git checkout FETCH_HEAD -- intergenic.fna.gz
+          gunzip -c intergenic.fna.gz > intergenic.fna
+          grep -c '^>' intergenic.fna
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: BLAST this shard
+        shell: bash -el {0}
+        run: python scripts/blast_shard.py intergenic.fna ${{ matrix.shard }} 20 hits_${{ matrix.shard }}.tsv 4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hits-${{ matrix.shard }}
+          path: hits_${{ matrix.shard }}.tsv
+          retention-days: 7
+
+  cluster:
+    name: cluster
+    needs: blast
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      clusters: ${{ steps.count.outputs.clusters }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the regions
+        run: |
+          git fetch origin "$IG_BRANCH" --depth 1
+          git checkout FETCH_HEAD -- intergenic.fna.gz
+          gunzip -c intergenic.fna.gz > intergenic.fna
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hits-*
+          path: hits
+          merge-multiple: true
+
+      - name: Cluster
+        run: python scripts/cluster_from_hits.py intergenic.fna hits passb
+
+      - id: count
+        run: |
+          N=$(ls passb/clusters/cl_*.fna 2>/dev/null | wc -l)
+          echo "clusters=$N" >> "$GITHUB_OUTPUT"
+          echo "clusters: $N"
+
+      - name: Push the clusters
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan "$CL_BRANCH"
+          git rm -rq --cached . || true
+          mkdir -p staged && mv passb/clusters staged/clusters
+          find . -maxdepth 1 ! -name . ! -name .git ! -name staged -exec rm -rf {} + || true
+          git add -f staged
+          git commit -q -m "Pass B clusters: ${{ steps.count.outputs.clusters }}"
+          git push -f origin "$CL_BRANCH"
+
+  cmfinder:
+    name: cmfinder shard ${{ matrix.shard }}
+    needs: cluster
+    if: needs.cluster.outputs.clusters != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the clusters
+        run: |
+          git fetch origin "$CL_BRANCH" --depth 1
+          git checkout FETCH_HEAD -- staged/clusters
+          ls staged/clusters | wc -l
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Run shard
+        shell: bash -el {0}
+        env:
+          CLUSTERS_DIR: staged/clusters
+          OUT_DIR: out
+        run: python scripts/run_shard.py ${{ matrix.shard }} 20 4
+
+      - name: Pack
+        if: always()
+        run: tar czf passb-motifs-${{ matrix.shard }}.tar.gz -C out .
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: passb-motifs-${{ matrix.shard }}
+          path: passb-motifs-${{ matrix.shard }}.tar.gz
+          retention-days: 7
