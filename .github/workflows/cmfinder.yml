@@ -1,0 +1,79 @@
+name: CMfinder over intergenic clusters
+
+on:
+  workflow_dispatch:
+    inputs:
+      nshards:
+        description: "Number of parallel shards"
+        default: "20"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: smoke test (install + 3 clusters)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Report the toolchain
+        shell: bash -el {0}
+        run: |
+          nproc
+          free -g | head -2
+          which -a cmfinder04.pl cmfinder.pl cmfinder04 cmfinder || true
+          perl -v | head -3 || true
+
+      - name: Run three clusters
+        shell: bash -el {0}
+        run: python scripts/run_shard.py 0 1 2 3
+
+      - name: Show what came out
+        shell: bash -el {0}
+        run: |
+          cat out/log_0.csv
+          find out -name '*.motif.*' | head -10
+          echo "motif files: $(find out -name '*.motif.*' | wc -l)"
+
+  shards:
+    name: shard ${{ matrix.shard }}
+    needs: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Run shard
+        shell: bash -el {0}
+        run: python scripts/run_shard.py ${{ matrix.shard }} 20 4
+
+      - name: Pack the motifs
+        if: always()
+        run: |
+          tar czf motifs-${{ matrix.shard }}.tar.gz -C out .
+          ls -lh motifs-${{ matrix.shard }}.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: motifs-${{ matrix.shard }}
+          path: motifs-${{ matrix.shard }}.tar.gz
+          retention-days: 7
