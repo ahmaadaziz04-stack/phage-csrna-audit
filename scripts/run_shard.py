@@ -112,6 +112,15 @@ def main():
     for f in glob.glob(os.path.join(CLUST, "cl_*.fna")):
         with open(f) as fh:
             sizes[os.path.basename(f)] = sum(1 for line in fh if line[0] == ">")
+    # MIN_SEQS skips the clusters that cannot carry a result: Pass A
+    # measured that below about 20 sequences almost no alignment has a
+    # base pair with detectable covariation power, so running CMfinder
+    # on them only makes candidates that would be discarded later.
+    min_seqs = int(os.environ.get("MIN_SEQS", "0"))
+    if min_seqs:
+        sizes = {c: n for c, n in sizes.items() if n >= min_seqs}
+        print(f"keeping {len(sizes)} clusters with >= {min_seqs} sequences", flush=True)
+
     ordered = sorted(sizes, key=lambda c: (-sizes[c], c))
     todo = ordered[shard::nshards]
     if limit:

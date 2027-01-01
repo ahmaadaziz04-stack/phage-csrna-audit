@@ -1,0 +1,173 @@
+name: Pass B deep clusters — CMfinder then R-scape
+
+# Only the clusters that can carry a result. Pass A measured that below
+# about 20 sequences almost no alignment holds a base pair with
+# detectable covariation power, so CMfinder on the shallow ones makes
+# candidates we would discard anyway. Of Pass B's 29,496 clusters, 4,168
+# reach 20 sequences; running those alone is about seven times less work
+# and loses nothing we could have interpreted.
+#
+# Scoring is part of this run, so nothing has to start it afterwards.
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_seqs:
+        description: "Smallest cluster to run"
+        default: "20"
+        required: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  cmfinder:
+    name: cmfinder ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the clusters
+        run: |
+          git fetch origin passb-mmclusters --depth 1
+          git checkout FETCH_HEAD -- staged/clusters
+          ls staged/clusters | wc -l
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - name: Run shard
+        shell: bash -el {0}
+        env:
+          CLUSTERS_DIR: staged/clusters
+          OUT_DIR: out
+          MIN_SEQS: ${{ inputs.min_seqs }}
+        run: python scripts/run_shard.py ${{ matrix.shard }} 20 4
+
+      - name: Pack
+        if: always()
+        run: tar czf deep-motifs-${{ matrix.shard }}.tar.gz -C out .
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deep-motifs-${{ matrix.shard }}
+          path: deep-motifs-${{ matrix.shard }}.tar.gz
+          retention-days: 14
+
+  rscape:
+    name: rscape ${{ matrix.shard }}
+    needs: cmfinder
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: deep-motifs-${{ matrix.shard }}
+          path: incoming
+
+      - name: Unpack
+        run: |
+          mkdir -p motifs
+          for t in incoming/*.tar.gz; do tar xzf "$t" -C motifs || true; done
+          echo "alignments: $(find motifs -name '*.motif.*' 2>/dev/null | wc -l)"
+
+      - name: Score
+        shell: bash -el {0}
+        run: python scripts/rscape_shard.py motifs rscape_${{ matrix.shard }}.csv 4
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deep-rscape-${{ matrix.shard }}
+          path: rscape_${{ matrix.shard }}.csv
+          retention-days: 14
+
+  collect:
+    name: merge and push
+    needs: rscape
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deep-rscape-*
+          path: parts
+
+      - name: Merge and summarise
+        run: |
+          python - <<'PY'
+          import csv, glob, os, statistics as st
+          files = sorted(glob.glob("parts/*/rscape_*.csv"))
+          rows, header = [], None
+          for f in files:
+              with open(f) as fh:
+                  r = csv.reader(fh)
+                  h = next(r, None)
+                  if h and header is None:
+                      header = h
+                  rows.extend(x for x in r if x)
+          os.makedirs("table", exist_ok=True)
+          with open("table/rscape_power.csv", "w", newline="") as fh:
+              w = csv.writer(fh)
+              if header:
+                  w.writerow(header)
+              w.writerows(rows)
+          i = {n: k for k, n in enumerate(header or [])}
+          def g(r, key, cast=int):
+              try:
+                  return cast(r[i[key]])
+              except Exception:
+                  return 0
+          n = max(len(rows), 1)
+          ns = sorted(g(r, "nseq") for r in rows)
+          both = sum(1 for r in rows if g(r, "n_cov") >= 1 and g(r, "n_power10") >= 1)
+          strict = sum(1 for r in rows if g(r, "n_cov") >= 2 and g(r, "n_power20") >= 2)
+          nopow = sum(1 for r in rows if g(r, "n_power10") == 0)
+          print(f"{len(files)} parts, {len(rows)} alignments")
+          if ns:
+              print(f"median depth {st.median(ns)}")
+          print(f"no power at 0.10: {nopow} ({100*nopow/n:.1f}%)")
+          print(f"covariation and power: {both} ({100*both/n:.2f}%)")
+          print(f"strict: {strict} ({100*strict/n:.2f}%)")
+          PY
+          wc -l table/rscape_power.csv
+
+      - name: Push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/push && cd /tmp/push
+          git init -q
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp -r "$GITHUB_WORKSPACE/table" .
+          git add table
+          git commit -q -m "Pass B deep clusters: R-scape with power"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" \
+            HEAD:refs/heads/results-passb-deep
